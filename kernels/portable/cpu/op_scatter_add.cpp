@@ -9,7 +9,6 @@
 #include <c10/util/irange.h>
 #include <executorch/kernels/portable/cpu/util/index_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
-#include <cstring>
 
 namespace torch {
 namespace executor {
@@ -17,6 +16,7 @@ namespace native {
 
 using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
+using namespace executorch::ET_RUNTIME_NAMESPACE;
 
 namespace {
 
@@ -29,16 +29,32 @@ void scatter_add_helper(
     const Tensor& index,
     Tensor& out,
     int64_t dim) {
+  // The index and src can be in any dim order, so both are read through their
+  // strides. A contiguous index, the usual case, is read in order.
+  const auto index_strides = index.strides();
+  const auto src_strides = src.strides();
+  const bool index_contiguous = is_contiguous_dim_order(
+      index.dim_order().data(), index.dim_order().size());
   for (const auto ix : c10::irange(index.numel())) {
     size_t ix_coord[kTensorDimensionLimit];
     indexToCoordinate(index, ix, ix_coord);
 
-    size_t src_ix = coordinateToIndex(src, ix_coord);
+    size_t index_ix = ix;
+    if (!index_contiguous) {
+      index_ix = 0;
+      for (const auto i : c10::irange(index.dim())) {
+        index_ix += ix_coord[i] * index_strides[i];
+      }
+    }
+    size_t src_ix = 0;
+    for (const auto i : c10::irange(src.dim())) {
+      src_ix += ix_coord[i] * src_strides[i];
+    }
 
     size_t out_coord[kTensorDimensionLimit];
     for (const auto i : c10::irange(out.dim())) {
       if (i == dim) {
-        out_coord[i] = index_data[ix];
+        out_coord[i] = index_data[index_ix];
       } else {
         out_coord[i] = ix_coord[i];
       }
@@ -64,12 +80,6 @@ Tensor& scatter_add_out(
       InvalidArgument,
       out);
 
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(self, src, out), InvalidArgument, out);
-
-  ET_KERNEL_CHECK(
-      ctx, tensor_is_default_dim_order(index), InvalidArgument, out);
-
   if (dim < 0) {
     dim += nonzero_dim(self);
   }
@@ -77,15 +87,21 @@ Tensor& scatter_add_out(
   ET_KERNEL_CHECK(
       ctx, resize_tensor(out, self.sizes()) == Error::Ok, InvalidArgument, out);
 
+  ET_KERNEL_CHECK(
+      ctx, tensor_data_is_in_default_dim_order(out), InvalidArgument, out);
+
   ScalarType self_type = self.scalar_type();
 
   ET_SWITCH_REALHBBF16_TYPES(self_type, ctx, "scatter_add.out", CTYPE, [&]() {
-    const CTYPE* self_data = self.const_data_ptr<CTYPE>();
     const int64_t* index_data = index.const_data_ptr<int64_t>();
     const CTYPE* src_data = src.const_data_ptr<CTYPE>();
     CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-    memcpy(out_data, self_data, self.nbytes());
+    // out is written in the default dim order, the layout that ATen gives it.
+    ET_KERNEL_CHECK(
+        ctx,
+        copy_to_default_dim_order(self, out_data) == Error::Ok,
+        InvalidArgument, );
 
     if (index.numel() != 0) {
       if (self.dim() == 0) {

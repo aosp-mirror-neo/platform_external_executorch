@@ -20,6 +20,7 @@ namespace native {
 
 using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
+using namespace executorch::ET_RUNTIME_NAMESPACE;
 
 namespace {
 
@@ -33,25 +34,28 @@ void gather_helper(
   const int64_t* index_data = index.const_data_ptr<int64_t>();
   CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-  if (index.dim() == 0) {
-    out_data[0] = in_data[index_data[0]];
-    return;
-  }
-
+  // The input and the index can be in any dim order, so both are read through
+  // their strides. A contiguous index, the usual case, is read in order.
+  const auto in_strides = in.strides();
+  const auto index_strides = index.strides();
+  const bool index_contiguous = is_contiguous_dim_order(
+      index.dim_order().data(), index.dim_order().size());
   for (const auto ix : c10::irange(index.numel())) {
     size_t ix_coord[kTensorDimensionLimit];
     indexToCoordinate(index, ix, ix_coord);
 
-    size_t in_coord[kTensorDimensionLimit];
-    for (const auto i : c10::irange(out.dim())) {
-      if (i == dim) {
-        in_coord[i] = index_data[ix];
-      } else {
-        in_coord[i] = ix_coord[i];
+    size_t index_ix = ix;
+    if (!index_contiguous) {
+      index_ix = 0;
+      for (const auto i : c10::irange(index.dim())) {
+        index_ix += ix_coord[i] * index_strides[i];
       }
     }
-
-    size_t in_ix = coordinateToIndex(in, in_coord);
+    size_t in_ix = 0;
+    for (const auto i : c10::irange(in.dim())) {
+      const size_t in_coord = i == dim ? index_data[index_ix] : ix_coord[i];
+      in_ix += in_coord * in_strides[i];
+    }
     size_t out_ix = coordinateToIndex(out, ix_coord);
 
     out_data[out_ix] = in_data[in_ix];
@@ -84,6 +88,9 @@ Tensor& gather_out(
       resize_tensor(out, index.sizes()) == Error::Ok,
       InvalidArgument,
       out);
+
+  ET_KERNEL_CHECK(
+      ctx, tensor_data_is_in_default_dim_order(out), InvalidArgument, out);
 
   static constexpr auto name = "gather.out";
 
