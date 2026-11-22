@@ -15,6 +15,8 @@ namespace executor {
 namespace native {
 
 using Tensor = executorch::aten::Tensor;
+using executorch::ET_RUNTIME_NAMESPACE::copy_to_default_dim_order;
+using executorch::ET_RUNTIME_NAMESPACE::tensor_data_is_in_default_dim_order;
 
 // clone.out(Tensor self, *, MemoryFormat? memory_format=None, Tensor(a!) out)
 // -> Tensor(a!)
@@ -38,8 +40,15 @@ Tensor& clone_out(
       InvalidArgument,
       out);
 
+  // A clone into the contiguous format writes out in the default dim order,
+  // whatever the dim order of self, as in ATen.
+  const bool to_default_dim_order = memory_format == MemoryFormat::Contiguous &&
+      tensor_data_is_in_default_dim_order(out);
   ET_KERNEL_CHECK(
-      context, tensors_have_same_dim_order(self, out), InvalidArgument, out);
+      context,
+      to_default_dim_order || tensors_have_same_dim_order(self, out),
+      InvalidArgument,
+      out);
 
   // Right now we only focus on contiguous memory, memory_format shall always
   // either a nullopt or exec::aten::MemoryFormat::Contiguous
@@ -50,7 +59,14 @@ Tensor& clone_out(
       InvalidArgument,
       out);
 
-  if (self.nbytes() > 0) {
+  if (to_default_dim_order) {
+    ET_KERNEL_CHECK(
+        context,
+        copy_to_default_dim_order(self, out.mutable_data_ptr()) ==
+            torch::executor::Error::Ok,
+        InvalidArgument,
+        out);
+  } else if (self.nbytes() > 0) {
     // Note that this check is important. It's valid for a tensor with numel 0
     // to have a null data pointer, but in some environments it's invalid to
     // pass a null pointer to memcpy() even when the size is zero.
