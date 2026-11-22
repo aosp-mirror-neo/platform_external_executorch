@@ -202,14 +202,15 @@ void compute_slice(
                dense_strides) == Error::Ok &&
         std::equal(t.strides().begin(), t.strides().end(), dense_strides);
   };
-  bool block_copy = in.dim_order() == out.dim_order() &&
-      has_dense_strides(in) && has_dense_strides(out);
-  for (const auto d : c10::irange(dim + 1)) {
-    block_copy = block_copy && in.dim_order()[d] == d;
+  bool block_copy = tensor_data_is_in_default_dim_order(in) &&
+      tensor_data_is_in_default_dim_order(out);
+  if (!block_copy && !in.dim_order().empty() &&
+      in.dim_order() == out.dim_order()) {
+    block_copy = has_dense_strides(in) && has_dense_strides(out);
+    for (const auto d : c10::irange(dim + 1)) {
+      block_copy = block_copy && in.dim_order()[d] == d;
+    }
   }
-  block_copy = block_copy ||
-      (tensor_data_is_in_default_dim_order(in) &&
-       tensor_data_is_in_default_dim_order(out));
   // The strided loop reads in at the coordinates of out and copies elements of
   // the size of in, so out must have the shape of the slice and the dtype of
   // in for it to stay inside both. Both paths check both, so whether out is
@@ -231,17 +232,25 @@ void compute_slice(
     const char* in_data = in.const_data_ptr<char>();
     char* out_data = out.mutable_data_ptr<char>();
     const size_t element_size = in.element_size();
+    size_t in_strides[kTensorDimensionLimit];
+    ET_KERNEL_CHECK(
+        ctx, get_data_strides(in, in_strides) == Error::Ok, InvalidArgument,
+        /* void */);
+    size_t out_strides[kTensorDimensionLimit];
+    ET_KERNEL_CHECK(
+        ctx, get_data_strides(out, out_strides) == Error::Ok, InvalidArgument,
+        /* void */);
     size_t coord[kTensorDimensionLimit];
     for (const auto i : c10::irange(out.numel())) {
       indexToCoordinate(out, i, coord);
       size_t out_index = 0;
       for (const auto d : c10::irange(out.dim())) {
-        out_index += coord[d] * out.strides()[d];
+        out_index += coord[d] * out_strides[d];
       }
       coord[dim] = start + coord[dim] * step;
       size_t in_index = 0;
       for (const auto d : c10::irange(in.dim())) {
-        in_index += coord[d] * in.strides()[d];
+        in_index += coord[d] * in_strides[d];
       }
       memcpy(
           out_data + out_index * element_size,

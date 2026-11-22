@@ -22,6 +22,7 @@ namespace {
 
 template <typename CTYPE>
 void scatter_add_helper(
+    KernelRuntimeContext& ctx,
     const CTYPE* src_data,
     const int64_t* index_data,
     CTYPE* out_data,
@@ -35,21 +36,22 @@ void scatter_add_helper(
   }
 
   // The index and src can be in any dim order, so both are read through their
-  // strides. A contiguous index, the usual case, is read in order.
-  const auto index_strides = index.strides();
-  const auto src_strides = src.strides();
-  const bool index_contiguous = is_contiguous_dim_order(
-      index.dim_order().data(), index.dim_order().size());
+  // strides.
+  size_t index_strides[kTensorDimensionLimit];
+  ET_KERNEL_CHECK(
+      ctx,
+      get_data_strides(index, index_strides) == Error::Ok,
+      InvalidArgument, );
+  size_t src_strides[kTensorDimensionLimit];
+  ET_KERNEL_CHECK(
+      ctx, get_data_strides(src, src_strides) == Error::Ok, InvalidArgument, );
   for (const auto ix : c10::irange(index.numel())) {
     size_t ix_coord[kTensorDimensionLimit];
     indexToCoordinate(index, ix, ix_coord);
 
-    size_t index_ix = ix;
-    if (!index_contiguous) {
-      index_ix = 0;
-      for (const auto i : c10::irange(index.dim())) {
-        index_ix += ix_coord[i] * index_strides[i];
-      }
+    size_t index_ix = 0;
+    for (const auto i : c10::irange(index.dim())) {
+      index_ix += ix_coord[i] * index_strides[i];
     }
     size_t src_ix = 0;
     for (const auto i : c10::irange(src.dim())) {
@@ -110,7 +112,7 @@ Tensor& scatter_add_out(
 
     if (index.numel() != 0) {
       scatter_add_helper<CTYPE>(
-          src_data, index_data, out_data, src, index, out, dim);
+          ctx, src_data, index_data, out_data, src, index, out, dim);
     }
   });
 

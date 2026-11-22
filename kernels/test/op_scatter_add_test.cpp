@@ -476,3 +476,24 @@ TEST_F(OpScatterAddOutTest, ValidZeroDimInputOneDimIndexAndOneDimSrc) {
   op_scatter_add_out(self, 0, index, src, out);
   EXPECT_TENSOR_EQ(out, tf_data.make({}, {16}));
 }
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpScatterAddOutTest, SrcWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  TensorImpl::SizesType src_sizes[2] = {2, 2};
+  float src_data[4] = {1, 2, 3, 4};
+  TensorImpl src_impl(ScalarType::Float, 2, src_sizes, src_data);
+  Tensor src(&src_impl);
+  Tensor self = tf_data.make({2, 3}, {10, 20, 30, 40, 50, 60});
+  Tensor index = tf_index.make({2, 2}, {2, 0, 1, 0});
+  Tensor out = tf_data.zeros({2, 3});
+  op_scatter_add_out(self, 1, index, src, out);
+  // clang-format off
+  EXPECT_TENSOR_EQ(out, tf_data.make({2, 3}, {12, 20, 31,
+                                              44, 53, 60}));
+  // clang-format on
+}
+#endif // USE_ATEN_LIB

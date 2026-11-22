@@ -26,6 +26,7 @@ namespace {
 
 template <typename CTYPE>
 void scatter_src_helper(
+    KernelRuntimeContext& ctx,
     const Tensor& in,
     int64_t dim,
     const Tensor& index,
@@ -45,22 +46,23 @@ void scatter_src_helper(
   }
 
   // The index and src can be in any dim order, so both are read through their
-  // strides. A contiguous index, the usual case, is read in order.
-  const auto index_strides = index.strides();
-  const auto src_strides = src.strides();
-  const bool index_contiguous = is_contiguous_dim_order(
-      index.dim_order().data(), index.dim_order().size());
+  // strides.
+  size_t index_strides[kTensorDimensionLimit];
+  ET_KERNEL_CHECK(
+      ctx,
+      get_data_strides(index, index_strides) == Error::Ok,
+      InvalidArgument, );
+  size_t src_strides[kTensorDimensionLimit];
+  ET_KERNEL_CHECK(
+      ctx, get_data_strides(src, src_strides) == Error::Ok, InvalidArgument, );
   for (const auto ix : c10::irange(index.numel())) {
     // @lint-ignore CLANGTIDY facebook-hte-CArray
     size_t ix_coord[kTensorDimensionLimit];
     indexToCoordinate(index, ix, ix_coord);
 
-    size_t index_ix = ix;
-    if (!index_contiguous) {
-      index_ix = 0;
-      for (const auto i : c10::irange(index.dim())) {
-        index_ix += ix_coord[i] * index_strides[i];
-      }
+    size_t index_ix = 0;
+    for (const auto i : c10::irange(index.dim())) {
+      index_ix += ix_coord[i] * index_strides[i];
     }
     size_t src_ix = 0;
     for (const auto i : c10::irange(src.dim())) {
@@ -84,6 +86,7 @@ void scatter_src_helper(
 
 template <typename CTYPE, typename CTYPE_VAL>
 void scatter_value_helper(
+    KernelRuntimeContext& ctx,
     const Tensor& in,
     int64_t dim,
     const Tensor& index,
@@ -96,20 +99,19 @@ void scatter_value_helper(
     dim += nonzero_dim(in);
   }
 
-  const auto index_strides = index.strides();
-  const bool index_contiguous = is_contiguous_dim_order(
-      index.dim_order().data(), index.dim_order().size());
+  size_t index_strides[kTensorDimensionLimit];
+  ET_KERNEL_CHECK(
+      ctx,
+      get_data_strides(index, index_strides) == Error::Ok,
+      InvalidArgument, );
   for (const auto ix : c10::irange(index.numel())) {
     // @lint-ignore CLANGTIDY facebook-hte-CArray
     size_t ix_coord[kTensorDimensionLimit];
     indexToCoordinate(index, ix, ix_coord);
 
-    size_t index_ix = ix;
-    if (!index_contiguous) {
-      index_ix = 0;
-      for (const auto i : c10::irange(index.dim())) {
-        index_ix += ix_coord[i] * index_strides[i];
-      }
+    size_t index_ix = 0;
+    for (const auto i : c10::irange(index.dim())) {
+      index_ix += ix_coord[i] * index_strides[i];
     }
 
     // @lint-ignore CLANGTIDY facebook-hte-CArray
@@ -156,7 +158,7 @@ Tensor& scatter_src_out(
         ctx,
         copy_to_default_dim_order(in, out.mutable_data_ptr()) == Error::Ok,
         InvalidArgument, );
-    scatter_src_helper<CTYPE>(in, dim, index, src, out);
+    scatter_src_helper<CTYPE>(ctx, in, dim, index, src, out);
   });
 
   return out;
@@ -193,7 +195,7 @@ Tensor& scatter_value_out(
         ctx,
         copy_to_default_dim_order(in, out.mutable_data_ptr()) == Error::Ok,
         InvalidArgument, );
-    scatter_value_helper<CTYPE>(in, dim, index, val, out);
+    scatter_value_helper<CTYPE>(ctx, in, dim, index, val, out);
   });
 
   return out;

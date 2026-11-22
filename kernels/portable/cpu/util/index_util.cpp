@@ -13,19 +13,20 @@
 namespace torch {
 namespace executor {
 
+using namespace executorch::ET_RUNTIME_NAMESPACE;
+
 namespace {
 
-// The kernels read an index that is not contiguous through its strides, so
-// check the values they read rather than the first index.numel() values in
-// memory.
+// The kernels read the index through its strides, so check the values they
+// read rather than the first index.numel() values in memory.
 bool check_index_values(const Tensor& index, int64_t dim, ssize_t dim_size) {
-  const auto strides = index.strides();
-  const bool index_contiguous = is_contiguous_dim_order(
-      index.dim_order().data(), index.dim_order().size());
+  size_t strides[kTensorDimensionLimit];
+  ET_LOG_AND_RETURN_IF_FALSE(get_data_strides(index, strides) == Error::Ok);
+  const bool index_is_default = tensor_data_is_in_default_dim_order(index);
   const int64_t* index_data = index.const_data_ptr<int64_t>();
   for (const auto i : c10::irange(index.numel())) {
     size_t offset = i;
-    if (!index_contiguous) {
+    if (!index_is_default) {
       size_t coord[kTensorDimensionLimit];
       indexToCoordinate(index, i, coord);
       offset = 0;

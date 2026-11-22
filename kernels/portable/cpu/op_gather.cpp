@@ -26,6 +26,7 @@ namespace {
 
 template <typename CTYPE>
 void gather_helper(
+    KernelRuntimeContext& ctx,
     const Tensor& in,
     const Tensor& index,
     Tensor& out,
@@ -35,21 +36,22 @@ void gather_helper(
   CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
   // The input and the index can be in any dim order, so both are read through
-  // their strides. A contiguous index, the usual case, is read in order.
-  const auto in_strides = in.strides();
-  const auto index_strides = index.strides();
-  const bool index_contiguous = is_contiguous_dim_order(
-      index.dim_order().data(), index.dim_order().size());
+  // their strides.
+  size_t in_strides[kTensorDimensionLimit];
+  ET_KERNEL_CHECK(
+      ctx, get_data_strides(in, in_strides) == Error::Ok, InvalidArgument, );
+  size_t index_strides[kTensorDimensionLimit];
+  ET_KERNEL_CHECK(
+      ctx,
+      get_data_strides(index, index_strides) == Error::Ok,
+      InvalidArgument, );
   for (const auto ix : c10::irange(index.numel())) {
     size_t ix_coord[kTensorDimensionLimit];
     indexToCoordinate(index, ix, ix_coord);
 
-    size_t index_ix = ix;
-    if (!index_contiguous) {
-      index_ix = 0;
-      for (const auto i : c10::irange(index.dim())) {
-        index_ix += ix_coord[i] * index_strides[i];
-      }
+    size_t index_ix = 0;
+    for (const auto i : c10::irange(index.dim())) {
+      index_ix += ix_coord[i] * index_strides[i];
     }
     size_t in_ix = 0;
     for (const auto i : c10::irange(in.dim())) {
@@ -95,7 +97,7 @@ Tensor& gather_out(
   static constexpr auto name = "gather.out";
 
   ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, name, CTYPE, [&]() {
-    gather_helper<CTYPE>(in, index, out, dim);
+    gather_helper<CTYPE>(ctx, in, index, out, dim);
   });
 
   return out;
