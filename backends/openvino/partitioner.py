@@ -219,14 +219,21 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         self._op_types_to_skip = op_types_to_skip
         self._op_names_to_skip = op_names_to_skip
         self._enabled_ops_by_name = enabled_ops_by_name
+        # A getitem asks about its source, so each node is checked only once.
+        self._support_cache: dict[torch.fx.Node, bool] = {}
 
-    def is_node_supported(self, _, node: torch.fx.Node) -> bool:
+    def is_node_supported(self, submodules, node: torch.fx.Node) -> bool:
         """
         Checks if a given node is supported by OpenVINO.
 
         :param node: The FX graph node representing an operation.
         :return: True if the node is supported, otherwise False.
         """
+        if node not in self._support_cache:
+            self._support_cache[node] = self._is_supported(submodules, node)
+        return self._support_cache[node]
+
+    def _is_supported(self, submodules, node: torch.fx.Node) -> bool:
         if node.op != "call_function":
             return False
 
@@ -235,6 +242,14 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
             op_type = node.target.__name__
         else:
             op_type = str(node.target)
+
+        if op_type == "getitem":
+            # A partition can neither take nor return a tuple, so a getitem goes
+            # where its source goes.
+            source = node.args[0]
+            return isinstance(source, torch.fx.Node) and self.is_node_supported(
+                submodules, source
+            )
 
         if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
             print(
@@ -248,9 +263,6 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         supported_ops = (
             OperatorSupport(options)._support_dict | self.extended_support_dict
         )
-        if op_type == "getitem":
-            return True
-
         if op_type in self.bool_unsupported_ops and _reads_only_bool(node):
             print("Op not supported for bool tensors: ", "torch.ops." + str(op_type))
             return False
@@ -284,6 +296,7 @@ class OpenvinoPartitioner(Partitioner):
             that reads the weight it unpacks turns that pattern off.
         :param op_names_to_skip: Edge graph node names to keep on the CPU, such as
             "aten_mul_tensor". Ops that OpenVINO converts whole cannot be skipped by name.
+            A getitem goes where the node it reads goes, so skip that node instead.
         """
         self.delegation_spec = DelegationSpec(OpenvinoBackend.__name__, compile_spec)
         self._op_types_to_skip = op_types_to_skip or set()
