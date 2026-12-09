@@ -50,11 +50,38 @@ _CONSTANT_COPY_DTYPES = {
 }
 
 
+# OpenVINO converts these whole, so they are kept out of the decomposition
+# unless they are skipped by type.
+_NOT_DECOMPOSED = [
+    torch.ops.aten.pixel_shuffle.default,
+    torch.ops.aten.upsample_bilinear2d.default,
+    torch.ops.aten.upsample_bilinear2d.vec,
+    torch.ops.aten.upsample_nearest2d.default,
+    torch.ops.aten.upsample_nearest2d.vec,
+    torch.ops.aten.stack.default,
+]
+
+
 class PatternNode:
     op_types: dict[str, Optional[list]] = {}
 
     def __init__(self):
         self.op_types = {}
+
+
+def _int4_readers(stack: torch.fx.Node) -> list[torch.fx.Node]:
+    """The nodes that read the uint8 weight an NNCF int4 pattern unpacks.
+    OpenVINO turns the pattern into an int4 constant, so a partition that
+    leaves one of them out returns int4 where uint8 is expected."""
+    readers: list[torch.fx.Node] = []
+    todo = [stack]
+    while todo:
+        for reader in todo.pop().users:
+            readers.append(reader)
+            val = reader.meta.get("val")
+            if isinstance(val, torch.Tensor) and val.dtype == torch.uint8:
+                todo.append(reader)
+    return readers
 
 
 def _reads_only_bool(node: torch.fx.Node) -> bool:
@@ -179,8 +206,8 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         """
         Initializes the OpenvinoOperatorsSupport class.
 
-        :param op_types_to_skip: A set of operator types to skip during support checking.
-        :param op_names_to_skip: A set of operator names to skip during support checking.
+        :param op_types_to_skip: Edge op types to keep on the CPU, such as "aten.mul.Tensor".
+        :param op_names_to_skip: Edge graph node names to keep on the CPU, such as "aten_mul_tensor".
         """
         if op_types_to_skip is None:
             op_types_to_skip = set()
@@ -209,6 +236,12 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         else:
             op_type = str(node.target)
 
+        if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
+            print(
+                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
+            )
+            return False
+
         if node.name in self._enabled_ops_by_name:
             return True
 
@@ -227,12 +260,6 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         else:
             print("Op not supported: ", "torch.ops." + str(op_type))
 
-        if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
-            print(
-                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
-            )
-            return False
-
         return False
 
 
@@ -249,12 +276,18 @@ class OpenvinoPartitioner(Partitioner):
         Initializes the OpenvinoPartitioner class.
 
         :param compile_spec: A list of compile specifications for OpenVINO.
-        :param op_types_to_skip: A set of operator types to skip during partitioning.
-        :param op_names_to_skip: A set of operator names to skip during partitioning.
+        :param op_types_to_skip: Edge op types to keep on the CPU, such as "aten.mul.Tensor".
+            An op that OpenVINO converts whole, such as "aten.stack.default", is then
+            no longer kept whole. If lowering decomposes it, as it does stack, its parts
+            are checked on their own and can still go to OpenVINO. Skipping
+            "aten.stack.default", another op of an NNCF int4 weight pattern, or an op
+            that reads the weight it unpacks turns that pattern off.
+        :param op_names_to_skip: Edge graph node names to keep on the CPU, such as
+            "aten_mul_tensor". Ops that OpenVINO converts whole cannot be skipped by name.
         """
         self.delegation_spec = DelegationSpec(OpenvinoBackend.__name__, compile_spec)
-        self._op_types_to_skip = op_types_to_skip
-        self._op_names_to_skip = op_names_to_skip
+        self._op_types_to_skip = op_types_to_skip or set()
+        self._op_names_to_skip = op_names_to_skip or set()
         self._enabled_ops_by_name: set = set()
 
     def ops_to_not_decompose(
@@ -268,15 +301,12 @@ class OpenvinoPartitioner(Partitioner):
         :param ep: The exported program.
         :return: A tuple consisting of a list of ops to keep and an optional filtering function.
         """
-        ops_not_decompose = [
-            torch.ops.aten.pixel_shuffle.default,
-            torch.ops.aten.upsample_bilinear2d.default,
-            torch.ops.aten.upsample_bilinear2d.vec,
-            torch.ops.aten.upsample_nearest2d.default,
-            torch.ops.aten.upsample_nearest2d.vec,
-            torch.ops.aten.stack.default,
-        ]
-        return (ops_not_decompose, None)
+        # Lowering rejects an op kept whole that is not delegated, so a skipped
+        # one is left to the decomposition.
+        return (
+            [op for op in _NOT_DECOMPOSED if str(op) not in self._op_types_to_skip],
+            None,
+        )
 
     def check_pattern(
         self, node: torch.fx.Node, pattern: type[PatternNode], enabled_ops: list
@@ -336,7 +366,11 @@ class OpenvinoPartitioner(Partitioner):
             ):
                 enabled_ops: list = []
                 pattern_match = self.check_pattern(node, stack_node, enabled_ops)
-                if pattern_match:
+                if pattern_match and not any(
+                    n.name in self._op_names_to_skip
+                    or getattr(n.target, "__name__", n.target) in self._op_types_to_skip
+                    for n in [*enabled_ops, *_int4_readers(node)]
+                ):
                     for pattern_op in enabled_ops:
                         self._enabled_ops_by_name.add(pattern_op.name)
 
@@ -347,6 +381,22 @@ class OpenvinoPartitioner(Partitioner):
         :param exported_program: The exported program.
         :return: A PartitionResult containing the partitioned graph and delegation tags.
         """
+        not_decomposed = {
+            str(op) for op in self.ops_to_not_decompose(exported_program)[0]
+        }
+        for node in exported_program.graph.nodes:
+            if (
+                not isinstance(node.target, str)
+                and node.name in self._op_names_to_skip
+                and node.target.__name__ in not_decomposed
+            ):
+                raise ValueError(
+                    f"{node.name} cannot be skipped by name, since OpenVINO converts "
+                    f"{node.target.__name__} whole. Add {node.target.__name__} to "
+                    "op_types_to_skip instead. That applies to every "
+                    f"{node.target.__name__} node, and if lowering then decomposes "
+                    "it, its parts can still go to OpenVINO."
+                )
         self.capture_nncf_patterns(exported_program.graph_module)
         partitioner = CapabilityBasedPartitioner(
             exported_program.graph_module,
