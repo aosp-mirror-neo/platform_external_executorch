@@ -32,7 +32,7 @@ from executorch.exir.lowered_backend_module import LoweredBackendModule
 from executorch.exir.passes import MemoryPlanningPass
 from executorch.exir.program import get_fake_program
 from executorch.runtime import Runtime
-from torch.export import export
+from torch.export import Dim, export
 from torch.export.graph_signature import InputKind, InputSpec, TensorArgument
 
 
@@ -89,10 +89,11 @@ class TestMLXPartitionerRejectsToEdge(unittest.TestCase):
         self.assertIn("to_edge_transform_and_lower", str(ctx.exception))
 
 
-def _lower(model, inputs, transform_passes=None):
+def _lower(model, inputs, transform_passes=None, compile_config=None):
     return to_edge_transform_and_lower(
         export(model, inputs, strict=False),
         transform_passes=transform_passes,
+        compile_config=compile_config,
         partitioner=[MLXPartitioner()],
     ).to_executorch()
 
@@ -114,7 +115,7 @@ def _cpu_ops(program) -> set:
     }
 
 
-def _run(model, inputs, transform_passes=None):
+def _run(model, inputs, transform_passes=None, compile_config=None):
     """Lower, execute, and return the node counts, the delegate count and the error.
 
     The delegate count is returned so a test can tell "decomposed onto this backend"
@@ -122,7 +123,7 @@ def _run(model, inputs, transform_passes=None):
     """
     with torch.no_grad():
         ref = model(*inputs)
-    program = _lower(model, inputs, transform_passes)
+    program = _lower(model, inputs, transform_passes, compile_config)
     delegates = _delegate_count(program)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "model.pte"
@@ -231,6 +232,73 @@ class TestMLXPartitionerUnsupportedDtypes(unittest.TestCase):
                 self.assertEqual(counts.get("ScatterAddNode", 0), scatters)
                 self.assertGreater(delegates, 0)
                 self.assertEqual(err, 0)
+
+
+class TestMLXPartitionerMaxMinDim(unittest.TestCase):
+    def test_0d_input_runs_on_the_cpu(self):
+        class MaxMin(nn.Module):
+            def forward(self, x):
+                x = x + 1
+                return torch.max(x, 0)[0] + torch.min(x, 0)[1]
+
+        counts, delegates, err = _run(MaxMin(), (torch.tensor(2.0),))
+        self.assertEqual(counts.get("MaxNode", 0), 0)
+        self.assertEqual(counts.get("ArgminNode", 0), 0)
+        self.assertGreater(delegates, 0)
+        self.assertEqual(err, 0)
+
+    def test_indices_of_an_input_that_may_be_empty_run_on_the_cpu(self):
+        # MLX rejects argmax and argmin on an empty array, and a Dim may be 0
+        # by default. min returns only values here, so it stays on MLX. Eager
+        # raises when the reduced dim is 0, so that dim may be 0 on MLX too.
+        class MaxMin(nn.Module):
+            def forward(self, x):
+                values, indices = torch.max(x, 1)
+                return values.sum() + indices.sum() + torch.min(x, 1)[0].sum()
+
+        model = MaxMin()
+        for size, dims, cpu_ops, run_sizes in (
+            ((0, 3), None, {"aten.max.dim_max"}, ((0, 3),)),
+            ((4, 3), {0: Dim("batch", max=16)}, {"aten.max.dim_max"}, ((0, 3), (4, 3))),
+            ((4, 3), {0: Dim("batch", min=1, max=16)}, set(), ((1, 3), (4, 3))),
+            ((4, 3), {1: Dim("n", max=16)}, set(), ((4, 1), (4, 3))),
+        ):
+            with self.subTest(size=size, dims=dims):
+                dynamic_shapes = None if dims is None else {"x": dims}
+                ep = export(
+                    model,
+                    (torch.randn(size),),
+                    dynamic_shapes=dynamic_shapes,
+                    strict=False,
+                )
+                program = to_edge_transform_and_lower(
+                    ep, partitioner=[MLXPartitioner()]
+                ).to_executorch()
+                self.assertEqual(_cpu_ops(program), cpu_ops)
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for run_size in run_sizes:
+                    x = torch.randn(run_size)
+                    self.assertTrue(torch.allclose(method.execute([x])[0], model(x)))
+
+
+class TestMLXPartitionerFloat64Elu(unittest.TestCase):
+    def test_float64_elu_stays_functional_on_the_cpu(self):
+        # The MLX delegate has no float64, and the CPU has no in-place elu, so
+        # elu must not be reinplaced. The IR check is off, as in production.
+        # x * 2 gives elu a temporary input, because reinplacing never writes
+        # into an immutable program input such as x.
+        class Model(nn.Module):
+            def forward(self, x):
+                return torch.nn.functional.elu(x * 2)
+
+        x = torch.linspace(-4.0, 4.0, 32, dtype=torch.float64)
+        config = EdgeCompileConfig(_check_ir_validity=False, _skip_dim_order=True)
+        _, _, err = _run(
+            Model(), (x,), transform_passes=get_default_passes(), compile_config=config
+        )
+        self.assertLess(err, 1e-12)
 
 
 class TestMLXPartitionerCpuFallback(unittest.TestCase):
@@ -655,8 +723,10 @@ class TestMLXPartitionerSharedConstants(unittest.TestCase):
 
             def forward(self, x):
                 y = self.linear(x) + self.linear(x * 2)
-                # elu is not lowered, so the last use lands in a second delegate.
-                return self.linear(torch.nn.functional.elu(y))
+                # The MLX delegate has no float64, so the round trip runs on the
+                # CPU and the last use lands in a second delegate. These tests
+                # run no pass that folds the round trip away.
+                return self.linear(y.double().float())
 
         _, delegates, err = _run(SharedLinear().eval(), (torch.randn(2, 4),))
         self.assertGreater(delegates, 1)
@@ -698,8 +768,10 @@ class TestMLXPartitionerSharedConstants(unittest.TestCase):
                 self.linear = nn.Linear(4, 4)
 
             def forward(self, x):
-                # elu is not lowered, so the second use lands in another delegate.
-                return self.linear(torch.nn.functional.elu(self.linear(x)))
+                # The MLX delegate has no float64, so the round trip runs on the
+                # CPU and the second use lands in another delegate. These tests
+                # run no pass that folds the round trip away.
+                return self.linear(self.linear(x).double().float())
 
         model = SharedLinear().eval()
         weight = model.linear.weight.detach().clone()
