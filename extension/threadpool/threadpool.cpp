@@ -44,10 +44,12 @@ namespace {
 // is corrupt. It's leaked in order to prevent segfaults.
 // Ref: https://github.com/pytorch/pytorch/issues/54752#issuecomment-810315302
 std::atomic<bool> leak_corrupted_threadpool{false};
+std::atomic<bool> threadpool_created{false};
 // Incremented in every child that fork() creates.
 size_t fork_generation = 0;
-// Serializes the replacement of the leaked threadpool. fork() holds it, so
-// that no child inherits it locked by a thread that does not exist there.
+// Serializes the creation and the replacement of the threadpool. fork() holds
+// it, so that no child inherits it locked by a thread that does not exist
+// there, or inherits the threadpool half built.
 std::mutex leak_mutex;
 
 void prepare_atfork() {
@@ -60,9 +62,14 @@ void parent_atfork() {
 
 void child_atfork() {
   leak_mutex.unlock();
-  leak_corrupted_threadpool = true;
+  leak_corrupted_threadpool = threadpool_created.load();
   ++fork_generation;
 }
+
+// Registered when the library loads: a fork() that has already started skips
+// the handlers registered after that, and runs no prepare handler for them.
+[[maybe_unused]] const int atfork_registered =
+    pthread_atfork(prepare_atfork, parent_atfork, child_atfork);
 #endif
 
 std::shared_ptr<pthreadpool> create_pthreadpool(size_t thread_count) {
@@ -170,6 +177,17 @@ ThreadPool* get_threadpool() {
     return nullptr; // NOLINT(facebook-hte-NullableReturn)
   }
 
+#if !defined(WIN32) && !defined(__EMSCRIPTEN__)
+  // A child forked while a static below is being initialized would wait for
+  // it forever, so they are initialized while fork() waits for this lock.
+  std::unique_lock<std::mutex> lock(leak_mutex, std::defer_lock);
+  if ET_UNLIKELY (
+      !threadpool_created.load(std::memory_order_acquire) ||
+      leak_corrupted_threadpool.load(std::memory_order_acquire)) {
+    lock.lock();
+  }
+#endif
+
   static const int num_threads = ([]() {
 #if defined(EXECUTORCH_THREADPOOL_USE_ALL_LOGICAL_CORES)
     // Use threads=cores.
@@ -217,16 +235,9 @@ ThreadPool* get_threadpool() {
 // Inheriting from old threadpool to get around segfault issue
 // commented above at child_atfork
 #if !defined(WIN32) && !defined(__EMSCRIPTEN__)
-  // @lint-ignore CLANGTIDY facebook-hte-std::once_flag
-  static std::once_flag flag;
-  // @lint-ignore CLANGTIDY facebook-hte-std::call_once
-  std::call_once(flag, []() {
-    pthread_atfork(prepare_atfork, parent_atfork, child_atfork);
-  });
-  if ET_UNLIKELY (leak_corrupted_threadpool.load(std::memory_order_acquire)) {
+  if ET_UNLIKELY (lock.owns_lock()) {
     // Several threads of the child can get here at once, and each must get the
     // new threadpool, so the flag clears only once it is in place.
-    std::lock_guard<std::mutex> lock(leak_mutex);
     if (leak_corrupted_threadpool.load(std::memory_order_relaxed)) {
       if (auto leaked = threadpool.release()) {
         // Not get_thread_count(): a parent thread inside run() at fork time
@@ -235,6 +246,7 @@ ThreadPool* get_threadpool() {
       }
       leak_corrupted_threadpool.store(false, std::memory_order_release);
     }
+    threadpool_created.store(true, std::memory_order_release);
   }
 #endif
   return threadpool.get();

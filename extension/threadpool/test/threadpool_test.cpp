@@ -134,6 +134,66 @@ bool may_use_more_than_one_cpu() {
           ::executorch::extension::cpuinfo::get_num_performant_cores()));
   std::exit(EXIT_SUCCESS);
 }
+
+// Forks again and again while another thread creates the pool for the first
+// time. Each child gets a pool and runs work on it, and a child that hangs is
+// ended by SIGALRM. Exits with success only if every child succeeded.
+[[noreturn]] void fork_while_threadpool_is_created() {
+  std::atomic<bool> started{false};
+  std::atomic<bool> created{false};
+  std::thread creator([&started, &created] {
+    started = true;
+    ::executorch::extension::threadpool::get_threadpool();
+    created = true;
+  });
+  while (!started) {
+    std::this_thread::yield();
+  }
+  std::vector<pid_t> children;
+  while (!created && children.size() < 50) {
+    const pid_t child = fork();
+    if (child == 0) {
+      alarm(10);
+      std::atomic<size_t> sum{0};
+      ::executorch::extension::threadpool::get_threadpool()->run(
+          [&sum](size_t i) { sum += i; }, 100);
+      std::_Exit(sum == 4950 ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    if (child == -1) {
+      std::abort();
+    }
+    children.push_back(child);
+  }
+  creator.join();
+  bool succeeded = true;
+  for (const pid_t child : children) {
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != EXIT_SUCCESS) {
+      succeeded = false;
+    }
+  }
+  std::_Exit(succeeded ? EXIT_SUCCESS : EXIT_FAILURE);
+}
+
+// Runs the race above several times, each in a new process where the pool
+// does not exist yet, since one try often misses the moment of creation.
+[[noreturn]] void fork_while_threadpool_is_first_created() {
+  for (int i = 0; i < 20; ++i) {
+    const pid_t process = fork();
+    if (process == 0) {
+      fork_while_threadpool_is_created();
+    }
+    int status = 0;
+    if (process == -1 || waitpid(process, &status, 0) != process ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != EXIT_SUCCESS) {
+      std::fprintf(stderr, "try %d failed, wait status %d\n", i, status);
+      std::exit(EXIT_FAILURE);
+    }
+  }
+  std::fprintf(stderr, "all tries passed\n");
+  std::exit(EXIT_SUCCESS);
+}
 #endif
 
 // Puts back the thread count a test changed, also when the test fails early.
@@ -361,6 +421,21 @@ TEST(ThreadPoolDeathTest, DefaultSizeHonorsCpuAffinity) {
       print_counts_on_one_cpu(), ExitedWithCode(EXIT_SUCCESS), expected);
 }
 
+TEST(ThreadPoolDeathTest, ForkWhileThreadpoolIsFirstCreated) {
+  static int runs = 0;
+  if (runs++ > 0) {
+    GTEST_SKIP() << "The pool may already exist in this process";
+  }
+  executorch::runtime::runtime_init();
+  // Reads the CPUs now, so that each try spends its forks on the pool's
+  // creation.
+  ::executorch::extension::cpuinfo::get_num_performant_cores();
+  EXPECT_EXIT(
+      fork_while_threadpool_is_first_created(),
+      ExitedWithCode(EXIT_SUCCESS),
+      "all tries passed");
+}
+
 TEST(ThreadPoolTest, ForkedChildReleasesInheritedSharedPthreadpool) {
   executorch::runtime::runtime_init();
   auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
@@ -401,6 +476,7 @@ TEST(ThreadPoolTest, ForkedChildThreadsShareOneNewThreadpool) {
     const pid_t child = fork();
     ASSERT_NE(child, -1);
     if (child == 0) {
+      alarm(10);
       std::atomic<bool> start{false};
       std::vector<::executorch::extension::threadpool::ThreadPool*> pools(4);
       std::vector<std::thread> threads;
@@ -478,20 +554,21 @@ TEST(ThreadPoolTest, ForkWhileForkedChildReplacesThreadpool) {
     const pid_t child = fork();
     ASSERT_NE(child, -1);
     if (child == 0) {
-      std::atomic<bool> start{false};
-      std::thread replacer([&start] {
-        while (!start) {
-        }
-        ::executorch::extension::threadpool::get_threadpool();
-      });
-      start = true;
+      alarm(10);
+      std::thread replacer(
+          [] { ::executorch::extension::threadpool::get_threadpool(); });
       for (volatile int spin = 0; spin < 2000; ++spin) {
       }
       const pid_t grandchild = fork();
       if (grandchild == 0) {
         alarm(5);
-        ::executorch::extension::threadpool::get_threadpool();
-        std::_Exit(EXIT_SUCCESS);
+        auto* pool = ::executorch::extension::threadpool::get_threadpool();
+        if (pool == nullptr || pool == threadpool) {
+          std::_Exit(EXIT_FAILURE);
+        }
+        std::atomic<size_t> sum{0};
+        pool->run([&sum](size_t i) { sum += i; }, 100);
+        std::_Exit(sum == 4950 ? EXIT_SUCCESS : EXIT_FAILURE);
       }
       replacer.join();
       int status = 0;
