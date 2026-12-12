@@ -393,6 +393,11 @@ not check the version: their `Module` refuses it with `share_memory_arenas` and 
 own copy without it. Programs whose shared buffers are in host memory keep version 0 and load
 everywhere.
 
+To run such a program, create the C++ `Module` with `share_memory_arenas`. It then makes one
+allocation of memory id 2 on its device for all methods. `Module` does not wait for the device
+after a call, so the methods need their device work on one stream, or a wait for the device
+between calls.
+
 **The choice is baked into the `.pte`.** A program exported with copies expects host tensors; one
 exported without them expects device tensors. Passing the wrong kind is a caller error, not
 something the runtime corrects, so the two are not interchangeable at run time.
