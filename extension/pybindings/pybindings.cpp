@@ -2540,8 +2540,15 @@ void synchronize_device_for_call(int index) {
 // refuse_tensors_on_other_devices_during_capture(). A capture that has failed
 // orders nothing, and the wait is refused then, so the call fails rather than
 // returning while GPU work it depends on may still run.
-void synchronize_tensor_devices(const Method& method) {
+void synchronize_tensor_devices(
+    const Method& method,
+    std::optional<int> shared_arena_device = std::nullopt) {
   std::vector<int> devices;
+  // Another method that shares this memory may run its device work on another
+  // stream, so a run waits for that device like for a device input.
+  if (shared_arena_device.has_value()) {
+    devices.push_back(*shared_arena_device);
+  }
   const auto add = [&devices](const EValue& value) {
     if (!value.isTensor() || value.toTensor().nbytes() == 0) {
       return;
@@ -2571,13 +2578,16 @@ void synchronize_tensor_devices(const Method& method) {
 // drop can free their memory at once. A run that failed with a CUDA error
 // usually fails the wait too. Its own error is the one to raise then, so the
 // wait's error is logged, which adds it to that exception.
-void synchronize_after_run(const Method& method, Error status) {
+void synchronize_after_run(
+    const Method& method,
+    Error status,
+    std::optional<int> shared_arena_device = std::nullopt) {
   if (status == Error::Ok) {
-    synchronize_tensor_devices(method);
+    synchronize_tensor_devices(method, shared_arena_device);
     return;
   }
   try {
-    synchronize_tensor_devices(method);
+    synchronize_tensor_devices(method, shared_arena_device);
   } catch (const std::exception& error) {
     // Not only std::runtime_error: a wait through torch raises
     // py::error_already_set.
@@ -4450,6 +4460,10 @@ inline std::shared_ptr<ProgramState> load_program(
   return state;
 }
 
+// Planned buffer 1 is memory id 2, where a program exported with
+// share_mutable_buffers keeps the mutable state its methods share.
+constexpr size_t kSharedArenaIndex = 1;
+
 /// A wrapper/util class for executorch memory allocations/manager.
 class ProgramMemory {
  public:
@@ -4461,12 +4475,17 @@ class ProgramMemory {
   /// declared before it, so that order is load-bearing. Device buffers come
   /// first so that a device that is missing or out of memory throws before the
   /// host arenas are allocated and zero-filled, rather than after.
+  ///
+  /// `shared_device_arena`, when given, backs memory id 2 if this method plans
+  /// it in device memory, instead of an allocation of its own.
   ProgramMemory(
       std::vector<int64_t>&& sizes,
-      std::vector<runtime::etensor::Device>&& devices)
+      std::vector<runtime::etensor::Device>&& devices,
+      std::shared_ptr<DeviceMemoryBuffer> shared_device_arena = nullptr)
       : runtime_allocator_(),
         planned_sizes_(std::move(sizes)),
         planned_devices_(std::move(devices)),
+        shared_device_arena_(std::move(shared_device_arena)),
         device_buffers_(allocate_device_buffers()),
         non_const_buffers_(allocate_host_buffers()),
         non_const_spans_(create_non_const_spans()),
@@ -4495,6 +4514,14 @@ class ProgramMemory {
       }
     }
     return false;
+  }
+
+  /// The device index of the shared memory id 2, if this method uses it.
+  std::optional<int> shared_arena_device() const {
+    if (!uses_shared_device_arena(kSharedArenaIndex)) {
+      return std::nullopt;
+    }
+    return planned_devices_[kSharedArenaIndex].index();
   }
 
   ProgramMemory(const ProgramMemory&) = delete;
@@ -4529,6 +4556,8 @@ class ProgramMemory {
 
   std::vector<runtime::etensor::Device> planned_devices_;
 
+  std::shared_ptr<DeviceMemoryBuffer> shared_device_arena_;
+
   // Backs device-tagged buffers; the entry is empty for a CPU-tagged buffer.
   // Parallel to non_const_buffers_ so both index by planned buffer id. Empty
   // for an all-host program.
@@ -4545,6 +4574,11 @@ class ProgramMemory {
 
   bool is_device_buffer(size_t index) const {
     return index < planned_devices_.size() && !planned_devices_[index].is_cpu();
+  }
+
+  bool uses_shared_device_arena(size_t index) const {
+    return index == kSharedArenaIndex && shared_device_arena_ != nullptr &&
+        is_device_buffer(index) && planned_sizes_[index] > 0;
   }
 
   std::vector<HostBuffer> allocate_host_buffers() {
@@ -4592,7 +4626,7 @@ class ProgramMemory {
         planned_devices_.size());
     result.reserve(planned_sizes_.size());
     for (size_t i = 0; i < planned_sizes_.size(); ++i) {
-      if (!is_device_buffer(i)) {
+      if (!is_device_buffer(i) || uses_shared_device_arena(i)) {
         result.emplace_back();
         continue;
       }
@@ -4616,7 +4650,9 @@ class ProgramMemory {
     std::vector<Span<uint8_t>> result;
     result.reserve(planned_sizes_.size());
     for (size_t i = 0; i < planned_sizes_.size(); ++i) {
-      if (is_device_buffer(i)) {
+      if (uses_shared_device_arena(i)) {
+        result.push_back(shared_device_arena_->as_span());
+      } else if (is_device_buffer(i)) {
         result.push_back(device_buffers_[i].as_span());
       } else {
         result.push_back(
@@ -4654,7 +4690,8 @@ bool has_device_buffers(const MethodMeta& method_meta) {
 /// every buffer is on the host, so one pass over the metadata answers both
 /// whether the method needs its own arenas and how big they are.
 std::shared_ptr<ProgramMemory> make_method_memory(
-    const MethodMeta& method_meta) {
+    const MethodMeta& method_meta,
+    std::shared_ptr<DeviceMemoryBuffer> shared_device_arena) {
   const size_t num_buffers = method_meta.num_memory_planned_buffers();
   std::vector<int64_t> sizes;
   std::vector<runtime::etensor::Device> devices;
@@ -4674,7 +4711,27 @@ std::shared_ptr<ProgramMemory> make_method_memory(
   if (!needs_device_memory) {
     return nullptr;
   }
-  return std::make_shared<ProgramMemory>(std::move(sizes), std::move(devices));
+  return std::make_shared<ProgramMemory>(
+      std::move(sizes), std::move(devices), std::move(shared_device_arena));
+}
+
+/// The size of memory id 2 if the method plans it in device memory, else 0.
+int64_t device_arena_2_size(
+    const MethodMeta& method_meta,
+    runtime::etensor::Device* device) {
+  if (method_meta.num_memory_planned_buffers() <= kSharedArenaIndex) {
+    return 0;
+  }
+  auto size = method_meta.memory_planned_buffer_size(kSharedArenaIndex);
+  THROW_IF_ERROR(size.error(), "Failed to get size of planned buffer 1");
+  auto planned_device =
+      method_meta.memory_planned_buffer_device(kSharedArenaIndex);
+  THROW_IF_ERROR(planned_device.error(), "Failed to get device of buffer 1");
+  if (size.get() == 0 || planned_device->is_cpu()) {
+    return 0;
+  }
+  *device = planned_device.get();
+  return size.get();
 }
 
 struct PyMethod final {
@@ -5116,7 +5173,8 @@ struct PyMethod final {
 #endif
     setup_output_storage(*storage_->method, output_storage_spans);
 #ifndef USE_ATEN_LIB
-    synchronize_tensor_devices(*storage_->method);
+    synchronize_tensor_devices(
+        *storage_->method, storage_->memory->shared_arena_device());
 #endif
     const auto graph_nodes = caller_capture_node_count();
     Error execute_status = storage_->method->execute();
@@ -5126,7 +5184,10 @@ struct PyMethod final {
         (execute_status == Error::Ok || !graph_nodes.has_value() ||
          caller_capture_node_count() != graph_nodes);
 #ifndef USE_ATEN_LIB
-    synchronize_after_run(*storage_->method, execute_status);
+    synchronize_after_run(
+        *storage_->method,
+        execute_status,
+        storage_->memory->shared_arena_device());
 #endif
     THROW_IF_ERROR(
         execute_status,
@@ -5899,7 +5960,12 @@ struct PyProgram final {
     // accelerator method cannot make the rest of the program unloadable. A
     // host-only method keeps sharing the program-wide arenas, so its planned
     // memory is not isolated from the other host-only methods of this program.
-    auto method_memory = make_method_memory(meta.get());
+    runtime::etensor::Device device = runtime::etensor::DeviceType::CPU;
+    auto shared_arena = device_arena_2_size(meta.get(), &device) > 0
+        ? shared_device_arena()
+        : nullptr;
+    auto method_memory =
+        make_method_memory(meta.get(), std::move(shared_arena));
     auto memory = method_memory ? std::move(method_memory) : memory_;
     Result<Method> res = state_->program_->load_method(
         method_name.c_str(),
@@ -5968,7 +6034,53 @@ struct PyProgram final {
   }
 
  private:
+  /// One allocation of memory id 2 for every method that plans it in device
+  /// memory, as the host-only methods share their arenas. It is made when the
+  /// first such method is loaded. If the methods plan it on different devices,
+  /// each keeps its own, and this returns nullptr.
+  std::shared_ptr<DeviceMemoryBuffer> shared_device_arena() {
+    if (shared_device_arena_ != nullptr || !may_share_device_arena_) {
+      return shared_device_arena_;
+    }
+    int64_t size = 0;
+    std::optional<runtime::etensor::Device> shared_device;
+    for (size_t i = 0; i < state_->program_->num_methods(); ++i) {
+      auto name = state_->program_->get_method_name(i).get();
+      auto method_meta = state_->program_->method_meta(name).get();
+      runtime::etensor::Device device = runtime::etensor::DeviceType::CPU;
+      const int64_t method_size = device_arena_2_size(method_meta, &device);
+      if (method_size == 0) {
+        continue;
+      }
+      if (shared_device.has_value() && *shared_device != device) {
+        // Export refuses shared mutable state on two devices, so memory id 2
+        // holds only each method's own activations here, and private memory
+        // is correct.
+        may_share_device_arena_ = false;
+        return nullptr;
+      }
+      shared_device = device;
+      size = std::max(size, method_size);
+    }
+    if (!shared_device.has_value()) {
+      return nullptr;
+    }
+    auto buffer = DeviceMemoryBuffer::create(
+        size, shared_device->type(), shared_device->index());
+    THROW_IF_ERROR(
+        buffer.error(),
+        "Failed to allocate %" PRId64 " bytes for memory id 2 on device %d:%d",
+        size,
+        static_cast<int>(shared_device->type()),
+        static_cast<int>(shared_device->index()));
+    shared_device_arena_ =
+        std::make_shared<DeviceMemoryBuffer>(std::move(buffer.get()));
+    return shared_device_arena_;
+  }
+
   std::shared_ptr<ProgramMemory> memory_;
+  std::shared_ptr<DeviceMemoryBuffer> shared_device_arena_;
+  bool may_share_device_arena_ = true;
   std::shared_ptr<ProgramState> state_;
   size_t debug_buffer_size_;
 };

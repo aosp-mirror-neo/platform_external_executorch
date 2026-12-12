@@ -30,8 +30,9 @@ the CUDA delegate copies an output whose memory layout has to change through
 the legacy default stream, and loading a method's CUDA weights copies each one
 with a plain ``cudaMemcpy``, which waits for the legacy default stream and for
 blocking streams. Weights an older export keeps in one blob wait for the whole
-GPU. A call with GPU inputs or outputs, and ``ExecuTorchResult.to_host()``,
-also wait for the whole GPU, so GPU data written on other streams stays safe.
+GPU. A call with GPU inputs or outputs, or of a method that shares GPU memory
+with other methods, and ``ExecuTorchResult.to_host()``, also wait for the whole
+GPU, so GPU data written on other streams stays safe.
 
 While ``s`` captures a CUDA graph, a call does not wait. The capture records
 the call's GPU work on ``s``, and a replay of the graph runs it. What the call

@@ -267,12 +267,14 @@ class Program:
         than the whole program, but whatever it does claim stays claimed for
         every method loaded after it.
 
-        A program exported with ``share_mutable_buffers=True`` relies on every
-        method reading its shared mutable state from one allocation. A method
-        with accelerator-placed buffers gets its own arenas instead, so it also
-        gets its own copy of that state and will not observe writes made through
-        another method. Export without ``share_mutable_buffers`` if a method
-        needs both accelerator memory and shared state.
+        A program exported with ``share_mutable_buffers=True`` keeps the mutable
+        state its methods share in memory id 2. Methods that place memory id 2
+        on the same accelerator use one allocation of it, claimed when the
+        first of them is loaded, so they see each other's writes, like the
+        host-only methods do. If methods place it on different accelerators,
+        each gets its own. A call of a method that uses that allocation waits
+        for the accelerator before and after the run, since another method may
+        use the memory from another stream.
 
         Args:
             name: The name of the method to load.
