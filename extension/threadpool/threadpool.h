@@ -114,6 +114,7 @@ class ThreadPool final {
   void run(runtime::FunctionRef<void(size_t)> fn, size_t range);
 
  private:
+  friend ThreadPool* get_threadpool();
   friend pthreadpool_t get_pthreadpool();
   friend std::shared_ptr<pthreadpool> get_shared_pthreadpool();
 

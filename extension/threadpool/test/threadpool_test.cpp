@@ -428,4 +428,83 @@ TEST(ThreadPoolTest, ForkedChildThreadsShareOneNewThreadpool) {
         << "child " << i << " wait status " << status;
   }
 }
+
+TEST(ThreadPoolTest, ForkedChildReplacesThreadpoolThatIsRunning) {
+  executorch::runtime::runtime_init();
+  auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+  std::atomic<bool> running{false};
+  std::atomic<bool> release{false};
+  std::thread runner([&] {
+    threadpool->run(
+        [&](size_t) {
+          running = true;
+          while (!release) {
+            std::this_thread::yield();
+          }
+        },
+        1);
+  });
+  while (!running) {
+    std::this_thread::yield();
+  }
+  const pid_t child = fork();
+  if (child == 0) {
+    // A hang in the child ends it with SIGALRM instead of blocking the test.
+    alarm(10);
+    std::atomic<size_t> sum{0};
+    ::executorch::extension::threadpool::get_threadpool()->run(
+        [&sum](size_t i) { sum += i; }, 100);
+    std::_Exit(sum == 4950 ? EXIT_SUCCESS : EXIT_FAILURE);
+  }
+  release = true;
+  runner.join();
+  ASSERT_NE(child, -1);
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
+      << "wait status " << status;
+}
+
+TEST(ThreadPoolTest, ForkWhileForkedChildReplacesThreadpool) {
+  executorch::runtime::runtime_init();
+  auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+  const RestoreThreadCount restore{
+      threadpool, static_cast<uint32_t>(threadpool->get_thread_count())};
+  // A bigger pool takes the child longer to replace, so the fork below is
+  // more likely to happen while it does.
+  // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+  ASSERT_TRUE(threadpool->_unsafe_reset_threadpool(32));
+  for (int i = 0; i < 20; ++i) {
+    const pid_t child = fork();
+    ASSERT_NE(child, -1);
+    if (child == 0) {
+      std::atomic<bool> start{false};
+      std::thread replacer([&start] {
+        while (!start) {
+        }
+        ::executorch::extension::threadpool::get_threadpool();
+      });
+      start = true;
+      for (volatile int spin = 0; spin < 2000; ++spin) {
+      }
+      const pid_t grandchild = fork();
+      if (grandchild == 0) {
+        alarm(5);
+        ::executorch::extension::threadpool::get_threadpool();
+        std::_Exit(EXIT_SUCCESS);
+      }
+      replacer.join();
+      int status = 0;
+      std::_Exit(
+          grandchild != -1 && waitpid(grandchild, &status, 0) == grandchild &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS
+              ? EXIT_SUCCESS
+              : EXIT_FAILURE);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
+        << "child " << i << " wait status " << status;
+  }
+}
 #endif

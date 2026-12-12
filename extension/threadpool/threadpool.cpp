@@ -46,8 +46,20 @@ namespace {
 std::atomic<bool> leak_corrupted_threadpool{false};
 // Incremented in every child that fork() creates.
 size_t fork_generation = 0;
+// Serializes the replacement of the leaked threadpool. fork() holds it, so
+// that no child inherits it locked by a thread that does not exist there.
+std::mutex leak_mutex;
+
+void prepare_atfork() {
+  leak_mutex.lock();
+}
+
+void parent_atfork() {
+  leak_mutex.unlock();
+}
 
 void child_atfork() {
+  leak_mutex.unlock();
   leak_corrupted_threadpool = true;
   ++fork_generation;
 }
@@ -208,17 +220,18 @@ ThreadPool* get_threadpool() {
   // @lint-ignore CLANGTIDY facebook-hte-std::once_flag
   static std::once_flag flag;
   // @lint-ignore CLANGTIDY facebook-hte-std::call_once
-  std::call_once(
-      flag, []() { pthread_atfork(nullptr, nullptr, child_atfork); });
+  std::call_once(flag, []() {
+    pthread_atfork(prepare_atfork, parent_atfork, child_atfork);
+  });
   if ET_UNLIKELY (leak_corrupted_threadpool.load(std::memory_order_acquire)) {
     // Several threads of the child can get here at once, and each must get the
     // new threadpool, so the flag clears only once it is in place.
-    static std::mutex leak_mutex;
     std::lock_guard<std::mutex> lock(leak_mutex);
     if (leak_corrupted_threadpool.load(std::memory_order_relaxed)) {
       if (auto leaked = threadpool.release()) {
-        auto t = leaked->get_thread_count();
-        threadpool = std::make_unique<ThreadPool>(t);
+        // Not get_thread_count(): a parent thread inside run() at fork time
+        // can leave the leaked pool's mutex_ locked, and nothing can unlock it.
+        threadpool = std::make_unique<ThreadPool>(leaked->thread_count_);
       }
       leak_corrupted_threadpool.store(false, std::memory_order_release);
     }
