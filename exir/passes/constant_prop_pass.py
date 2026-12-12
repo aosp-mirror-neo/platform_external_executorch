@@ -9,7 +9,7 @@ import hashlib
 import logging
 import operator
 from collections import Counter, OrderedDict
-from typing import Any, cast, Mapping, Optional
+from typing import Any, cast, Collection, Mapping, Optional
 
 import torch
 from executorch.exir import memory
@@ -112,9 +112,11 @@ def _get_buffer(
 
 def get_constant_placeholder_dict(
     exported_program: ExportedProgram,
+    mutable_buffers: Collection[str] = (),
 ) -> OrderedDict[torch.fx.Node, torch.Tensor]:
     """
-    Returns a dictionary of placeholder node -> constant tensor.
+    Returns a dictionary of placeholder node -> constant tensor. Buffers in
+    mutable_buffers are not constants, even where this program only reads them.
     """
     inputs = ConstantInputs.of(exported_program)
     const_node_to_tensor: OrderedDict[torch.fx.Node, torch.Tensor] = OrderedDict()
@@ -128,7 +130,10 @@ def get_constant_placeholder_dict(
             const_node_to_tensor[node] = exported_program.state_dict[
                 inputs.parameters[node.name]
             ]
-        elif inputs.is_constant_buffer(node):
+        elif (
+            inputs.is_constant_buffer(node)
+            and inputs.buffers[node.name] not in mutable_buffers
+        ):
             const_node_to_tensor[node] = cast(
                 torch.Tensor, _get_buffer(exported_program, inputs, node)
             )
@@ -243,12 +248,15 @@ def _nodes_written_in_place(
 def get_propagated_const_tensor_dict(
     exported_program: ExportedProgram,
     custom_skip_targets: Optional[set[EdgeOpOverload]],
+    mutable_buffers: Collection[str] = (),
 ) -> OrderedDict[torch.fx.Node, torch.Tensor]:
     """
     Propagates constants and returns a dictionary of node->constant tensors.
     """
     # Initialize dict with all constant placeholders.
-    const_node_to_tensor = get_constant_placeholder_dict(exported_program)
+    const_node_to_tensor = get_constant_placeholder_dict(
+        exported_program, mutable_buffers
+    )
 
     if custom_skip_targets is not None:
         all_skip_targets = custom_skip_targets
@@ -499,6 +507,8 @@ def constant_prop_pass(
     exported_program: ExportedProgram,
     custom_skip_targets: Optional[set[EdgeOpOverload]] = None,
     _skip_dim_order: bool = True,
+    *,
+    mutable_buffers: Collection[str] = (),
 ) -> ExportedProgram:
     """
     This pass is for constant propagation for Exported Program with lifted parameters,
@@ -509,6 +519,9 @@ def constant_prop_pass(
     Args:
         exported_program: The ExportedProgram to perform constant propagation on.
         custom_skip_targets: Optional set of EdgeOpOverload targets to skip during constant propagation.
+        mutable_buffers: FQNs of buffers that are not constants even where this program
+            only reads them, such as buffers that methods share with
+            MemoryPlanningPass(share_mutable_buffers=True) and another method changes.
 
     Returns:
         The modified ExportedProgram with constant propagation applied.
@@ -530,7 +543,7 @@ def constant_prop_pass(
         )
 
     const_node_to_tensor = get_propagated_const_tensor_dict(
-        exported_program, custom_skip_targets
+        exported_program, custom_skip_targets, mutable_buffers
     )
 
     # Get old input specs.

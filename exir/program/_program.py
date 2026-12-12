@@ -1930,7 +1930,11 @@ class EdgeProgramManager:
                         "Cannot run do_quant_fusion_and_const_prop on a graph with a backward signature intended for on-device training."
                         " Please set do_quant_fusion_and_const_prop to False in the ExecutorchBackendConfig."
                     )
-                program = quant_fusion_and_const_prop_pass(program)
+                # A method that only reads a shared buffer must not fold its
+                # initial value, as another method can change it.
+                program = quant_fusion_and_const_prop_pass(
+                    program, mutable_buffers=shared
+                )
             if config.run_reinplace_pass or config.reinplace_extra_ops:
                 extra = config.reinplace_extra_ops or frozenset()
                 program = reinplace_pass(

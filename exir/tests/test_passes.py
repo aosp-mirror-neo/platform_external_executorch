@@ -11,7 +11,7 @@ import itertools
 import os
 import tempfile
 import unittest
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import executorch.exir as exir
 
@@ -39,6 +39,7 @@ from executorch.exir import (
     to_edge_transform_and_lower,
 )
 from executorch.exir.backend.test.op_partitioner_demo import AddMulPartitionerDemo
+from executorch.exir.capture._capture import patch_forward
 from executorch.exir.dialects._ops import bind_pattern_to_op, ops, ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.emit import emit_program
@@ -2841,6 +2842,78 @@ class TestPasses(unittest.TestCase):
             edge_manager._edge_programs["forward"]
         )
         self.assertEqual(count_adds(edge_manager.exported_program().graph_module), 2)
+
+    def test_constant_prop_pass_keeps_buffers_other_methods_change(self) -> None:
+        class SharedState(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.zeros(2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.state.add_(x)
+                return x * 2
+
+            def read_scaled(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.state * 2
+
+        def count_muls(program: torch.export.ExportedProgram) -> int:
+            return len(
+                program.graph.find_nodes(
+                    op="call_function", target=exir_ops.edge.aten.mul.Tensor
+                )
+            )
+
+        def edge() -> EdgeProgramManager:
+            model = SharedState()
+            methods = {"forward": export(model, (torch.ones(2),))}
+            with patch_forward(model, model.read_scaled):
+                methods["read_scaled"] = export(model, (torch.ones(2),))
+            return to_edge(methods)
+
+        # read_scaled alone never changes the state, so it folds state * 2.
+        reader = edge().exported_program("read_scaled")
+        self.assertEqual(count_muls(constant_prop_pass(copy.deepcopy(reader))), 0)
+        self.assertEqual(
+            count_muls(constant_prop_pass(reader, mutable_buffers=["state"])), 1
+        )
+
+        def read_scaled_plan(memory_planning_pass: Any) -> exir.schema.ExecutionPlan:
+            program = (
+                edge()
+                .to_executorch(
+                    ExecutorchBackendConfig(
+                        memory_planning_pass=memory_planning_pass,
+                        do_quant_fusion_and_const_prop=True,
+                    )
+                )
+                .executorch_program
+            )
+            (plan,) = [p for p in program.execution_plan if p.name == "read_scaled"]
+            return plan
+
+        # Without sharing, read_scaled has its own copy of the state, which
+        # nothing changes, so it still folds.
+        for memory_planning_pass in (
+            MemoryPlanningPass(),
+            {"forward": MemoryPlanningPass(), "read_scaled": MemoryPlanningPass()},
+        ):
+            plan = read_scaled_plan(memory_planning_pass)
+            self.assertEqual([op.name for op in plan.operators], ["aten::add"])
+
+        # With sharing, forward changes the state that read_scaled reads.
+        plan = read_scaled_plan(MemoryPlanningPass(share_mutable_buffers=True))
+        self.assertEqual(
+            sorted(op.name for op in plan.operators), ["aten::add", "aten::mul"]
+        )
+        self.assertIn(
+            2,
+            {
+                value.val.allocation_info.memory_id
+                for value in plan.values
+                if isinstance(value.val, exir.schema.Tensor)
+                and value.val.allocation_info is not None
+            },
+        )
 
     def test_constant_prop_pass_for_no_grad(self) -> None:
         class LSTM(torch.nn.Module):
