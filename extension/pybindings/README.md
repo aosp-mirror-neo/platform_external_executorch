@@ -228,8 +228,8 @@ A dropped result that only these bindings used gives its memory back to the
 pool at once. These bindings use such memory only in copies on the legacy
 default stream and in method calls, which wait for the device before they
 return, except a call recorded into a CUDA graph, whose results must stay
-alive while the graph is in use. The drop frees it on a stream these bindings
-make for each device, which runs after work on the legacy default stream, then
+alive while the graph is in use. The drop frees it on the CUDA allocator's
+deallocation stream, which runs after work on the legacy default stream, then
 waits for the free, so CUDA can hand the memory to a `cudaMalloc` that needs
 it, such as one from torch. Nothing captures on that stream, so the drop also
 works while the dropping thread captures a CUDA graph.
